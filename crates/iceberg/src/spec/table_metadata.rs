@@ -483,10 +483,11 @@ impl TableMetadata {
                         .with_context("file_path", metadata_location)
                         .with_source(e)
                 })?;
-            serde_json::from_slice(&decompressed_data)?
+            serde_json::from_slice(&decompressed_data)
         } else {
-            serde_json::from_slice(&metadata_content)?
-        };
+            serde_json::from_slice(&metadata_content)
+        }
+        .map_err(|e| Error::from(e).with_context("file_path", metadata_location))?;
 
         Ok(metadata)
     }
@@ -3844,6 +3845,25 @@ mod tests {
 
         // Verify it returns an error
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_read_invalid_json_reports_file_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let metadata_location = temp_dir.path().join("v1.metadata.json");
+        fs::write(&metadata_location, r#"{"format-version": 2}"#).unwrap();
+        let metadata_location = metadata_location.to_str().unwrap();
+
+        let err = TableMetadata::read_from(&FileIO::new_with_fs(), metadata_location)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.to_string()
+                .contains(&format!("file_path: {metadata_location}")),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
