@@ -113,6 +113,10 @@ impl PartitionValueCalculator {
 
     /// Calculate partition values for a record batch.
     ///
+    /// Source columns, and the structs they are nested in, are found by field id, or by name
+    /// where the batch's fields carry no field ids. So the batch may order its columns
+    /// differently from the table schema and leave out columns that are not partition sources.
+    ///
     /// This method:
     /// 1. Projects the source columns from the batch
     /// 2. Applies partition transforms to each source column
@@ -134,7 +138,7 @@ impl PartitionValueCalculator {
     /// - StructArray construction fails
     pub fn calculate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
         // Project source columns from the batch
-        let source_columns = self.projector.project_column(batch.columns())?;
+        let source_columns = self.projector.project_batch_columns(batch)?;
 
         // Get expected struct fields for the result
         let expected_struct_fields = match &self.partition_arrow_type {
@@ -161,10 +165,12 @@ impl PartitionValueCalculator {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_array::{BinaryArray, Int32Array, LargeBinaryArray, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema as ArrowSchema};
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
     use super::*;
     use crate::spec::{NestedField, PartitionSpecBuilder, PrimitiveType, Transform};
@@ -303,6 +309,68 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("unpartitioned table")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::by_field_id(true)]
+    #[case::by_name(false)]
+    fn test_partition_calculator_reordered_batch_uses_source_column(#[case] with_ids: bool) {
+        let table_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(2, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(3, "b", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let partition_spec = PartitionSpecBuilder::new(Arc::new(table_schema.clone()))
+            .add_partition_field("a", "a_identity", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let calculator = PartitionValueCalculator::try_new(&partition_spec, &table_schema).unwrap();
+
+        let field = |name: &str, id: i32| {
+            let field = Field::new(name, DataType::Int32, false);
+            if with_ids {
+                field.with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    id.to_string(),
+                )]))
+            } else {
+                field
+            }
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field("id", 1),
+                field("b", 3),
+                field("a", 2),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![300, 301])),
+                Arc::new(Int32Array::from(vec![200, 201])),
+            ],
+        )
+        .unwrap();
+
+        let result = calculator.calculate(&batch).unwrap();
+
+        let DataType::Struct(expected_fields) = calculator.partition_arrow_type() else {
+            unreachable!()
+        };
+        let expected = StructArray::try_new(
+            expected_fields.clone(),
+            vec![Arc::new(Int32Array::from(vec![200, 201]))],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result.as_any().downcast_ref::<StructArray>().unwrap(),
+            &expected
         );
     }
 }

@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::fmt::{self, Debug, Formatter};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
 use arrow_buffer::NullBuffer;
@@ -36,7 +38,62 @@ pub struct RecordBatchProjector {
     field_indices: Vec<Vec<usize>>,
     // The schema reference after projection. This schema is derived from the original schema based on the given field IDs.
     projected_schema: SchemaRef,
+    // For each projected field, the fields on its path in the original schema, root first.
+    field_paths: Vec<Vec<PathField>>,
+    resolved_field_indices: ResolvedFieldIndices,
 }
+
+/// A field on the path to a projected field, as a record batch's columns are matched against it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathField {
+    name: String,
+    id: Option<i32>,
+}
+
+/// `field_indices` resolved against the fields of the last record batch projected.
+#[derive(Default)]
+struct ResolvedFieldIndices(Mutex<Option<ResolvedFor>>);
+
+struct ResolvedFor {
+    // Held so that the addresses `is_for` compares cannot be reused while they are cached.
+    fields: Fields,
+    field_indices: Arc<[Vec<usize>]>,
+}
+
+impl ResolvedFor {
+    /// Whether `fields` are the very fields this was resolved for.
+    fn is_for(&self, fields: &Fields) -> bool {
+        std::ptr::eq::<[FieldRef]>(&*self.fields, &**fields)
+            || (self.fields.len() == fields.len()
+                && self
+                    .fields
+                    .iter()
+                    .zip(fields.iter())
+                    .all(|(cached, field)| Arc::ptr_eq(cached, field)))
+    }
+}
+
+impl Clone for ResolvedFieldIndices {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Debug for ResolvedFieldIndices {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedFieldIndices")
+            .finish_non_exhaustive()
+    }
+}
+
+// The cache does not change what a projector projects.
+impl PartialEq for ResolvedFieldIndices {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ResolvedFieldIndices {}
 
 impl RecordBatchProjector {
     /// Init ArrowFieldProjector
@@ -56,6 +113,7 @@ impl RecordBatchProjector {
         F2: Fn(&Field) -> bool,
     {
         let mut field_indices = Vec::with_capacity(field_ids.len());
+        let mut field_paths = Vec::with_capacity(field_ids.len());
         let mut fields = Vec::with_capacity(field_ids.len());
         for &id in field_ids {
             let mut field_index = vec![];
@@ -71,13 +129,31 @@ impl RecordBatchProjector {
                     .with_context("field_id", id.to_string())
             })?;
             fields.push(field.clone());
+            field_paths.push(Self::path_fields(original_schema.fields(), &field_index)?);
             field_indices.push(field_index);
         }
         let delete_arrow_schema = Arc::new(Schema::new(fields));
         Ok(Self {
             field_indices,
             projected_schema: delete_arrow_schema,
+            field_paths,
+            resolved_field_indices: ResolvedFieldIndices::default(),
         })
+    }
+
+    fn path_fields(mut fields: &Fields, field_index: &[usize]) -> Result<Vec<PathField>> {
+        let mut path = Vec::with_capacity(field_index.len());
+        for &pos in field_index.iter().rev() {
+            let field = &fields[pos];
+            path.push(PathField {
+                name: field.name().clone(),
+                id: try_get_field_id_from_metadata(field)?,
+            });
+            if let DataType::Struct(children) = field.data_type() {
+                fields = children;
+            }
+        }
+        Ok(path)
     }
 
     /// Create RecordBatchProjector using Iceberg schema.
@@ -150,23 +226,50 @@ impl RecordBatchProjector {
     }
 
     /// Do projection with record batch
+    ///
+    /// Each field on the way to a projected field is found among its siblings in the batch by
+    /// field id, or by name where none of the siblings carries a field id. So the batch may order
+    /// its columns differently from the projector's schema, leave out columns that are not
+    /// projected, or carry extra ones.
     pub(crate) fn project_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
         RecordBatch::try_new(
             self.projected_schema.clone(),
-            self.project_column(batch.columns())?,
+            self.project_batch_columns(&batch)?,
         )
         .map_err(|err| invalid_data!("{err}"))
     }
 
+    /// Projects the columns of `batch`, found as in [`Self::project_batch`].
+    pub(crate) fn project_batch_columns(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let field_indices = self.resolved_field_indices(batch.schema_ref().fields())?;
+        self.project_columns_at(batch.columns(), &field_indices)
+    }
+
     /// Do projection with columns
+    ///
+    /// `batch` holds the columns of a record batch laid out as the schema this projector was
+    /// built from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`] if a projected column is missing from `batch`, or a
+    /// column on the way to it is not a struct.
     pub fn project_column(&self, batch: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
-        let mut columns = Vec::with_capacity(self.field_indices.len());
-        for (index_vec, field) in self
-            .field_indices
+        self.project_columns_at(batch, &self.field_indices)
+    }
+
+    fn project_columns_at(
+        &self,
+        batch: &[ArrayRef],
+        field_indices: &[Vec<usize>],
+    ) -> Result<Vec<ArrayRef>> {
+        let mut columns = Vec::with_capacity(field_indices.len());
+        for (projected, (index_vec, field)) in field_indices
             .iter()
             .zip(self.projected_schema.fields())
+            .enumerate()
         {
-            let column = Self::get_column_by_field_index(batch, index_vec)?;
+            let column = self.get_column_by_field_index(batch, index_vec, projected)?;
             let column = match (column.data_type(), field.data_type()) {
                 (DataType::LargeBinary, DataType::Binary) => cast(&column, &DataType::Binary)
                     .map_err(|err| {
@@ -180,19 +283,22 @@ impl RecordBatchProjector {
         Ok(columns)
     }
 
-    fn get_column_by_field_index(batch: &[ArrayRef], field_index: &[usize]) -> Result<ArrayRef> {
+    fn get_column_by_field_index(
+        &self,
+        batch: &[ArrayRef],
+        field_index: &[usize],
+        projected: usize,
+    ) -> Result<ArrayRef> {
         let mut rev_iterator = field_index.iter().rev();
-        let mut array = &batch[*rev_iterator.next().unwrap()];
+        let mut array = self.column_at(batch, *rev_iterator.next().unwrap(), projected)?;
         let mut ancestor_nulls = None;
-        for idx in rev_iterator {
+        for (depth, idx) in rev_iterator.enumerate() {
             let struct_array = array
                 .as_any()
                 .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    Error::new(ErrorKind::Unexpected, "Cannot convert Array to StructArray")
-                })?;
+                .ok_or_else(|| self.not_a_struct(projected, depth, array.data_type()))?;
             ancestor_nulls = NullBuffer::union(ancestor_nulls.as_ref(), struct_array.nulls());
-            array = struct_array.column(*idx);
+            array = self.column_at(struct_array.columns(), *idx, projected)?;
         }
         let Some(ancestor_nulls) = ancestor_nulls else {
             // Iceberg leaf types handled here have logical_nulls() == nulls(), so no null
@@ -204,18 +310,149 @@ impl RecordBatchProjector {
             array.to_data().into_builder().nulls(null_buffer).build()?,
         ))
     }
+
+    fn column_at<'a>(
+        &self,
+        columns: &'a [ArrayRef],
+        idx: usize,
+        projected: usize,
+    ) -> Result<&'a ArrayRef> {
+        columns.get(idx).ok_or_else(|| {
+            invalid_data!(
+                "Cannot project field {}: column index {idx} is out of bounds for length {}",
+                self.field_name(projected),
+                columns.len()
+            )
+        })
+    }
+
+    fn resolved_field_indices(&self, fields: &Fields) -> Result<Arc<[Vec<usize>]>> {
+        if let Ok(cache) = self.resolved_field_indices.0.lock()
+            && let Some(resolved) = cache.as_ref()
+            && resolved.is_for(fields)
+        {
+            return Ok(Arc::clone(&resolved.field_indices));
+        }
+        let field_ids = Self::field_ids(fields)?;
+        let field_indices: Arc<[Vec<usize>]> = (0..self.field_indices.len())
+            .map(|projected| self.resolve_field_index(fields, &field_ids, projected))
+            .collect::<Result<_>>()?;
+        if let Ok(mut cache) = self.resolved_field_indices.0.lock() {
+            *cache = Some(ResolvedFor {
+                fields: fields.clone(),
+                field_indices: Arc::clone(&field_indices),
+            });
+        }
+        Ok(field_indices)
+    }
+
+    fn field_ids(fields: &Fields) -> Result<Vec<Option<i32>>> {
+        fields
+            .iter()
+            .map(|field| {
+                try_get_field_id_from_metadata(field)
+                    .map_err(|err| err.with_context("column", field.name()))
+            })
+            .collect()
+    }
+
+    /// Finds the path, in the same leaf-first order as `field_indices`, to projected field
+    /// `projected` in a batch with `batch_fields`, whose field ids are `batch_field_ids`.
+    fn resolve_field_index(
+        &self,
+        batch_fields: &Fields,
+        batch_field_ids: &[Option<i32>],
+        projected: usize,
+    ) -> Result<Vec<usize>> {
+        let path = &self.field_paths[projected];
+        let mut resolved = Vec::with_capacity(path.len());
+        let mut fields = batch_fields;
+        let mut field_ids = Cow::Borrowed(batch_field_ids);
+        for depth in 0..path.len() {
+            let idx = self.find_column(fields, &field_ids, projected, depth)?;
+            resolved.push(idx);
+            if depth + 1 < path.len() {
+                let DataType::Struct(children) = fields[idx].data_type() else {
+                    return Err(self.not_a_struct(projected, depth, fields[idx].data_type()));
+                };
+                fields = children;
+                field_ids = Cow::Owned(Self::field_ids(children)?);
+            }
+        }
+        resolved.reverse();
+        Ok(resolved)
+    }
+
+    /// Finds the field at `depth` on the path to projected field `projected` among `fields`, by
+    /// field id if any of `fields` carries one, by name otherwise.
+    fn find_column(
+        &self,
+        fields: &Fields,
+        field_ids: &[Option<i32>],
+        projected: usize,
+        depth: usize,
+    ) -> Result<usize> {
+        let expected = &self.field_paths[projected][depth];
+        let by_id = expected
+            .id
+            .filter(|_| field_ids.iter().any(Option::is_some));
+        let mut matches = (0..fields.len()).filter(|&idx| match by_id {
+            Some(id) => field_ids[idx] == Some(id),
+            None => *fields[idx].name() == expected.name,
+        });
+        let columns = match matches.next() {
+            None => "no column".to_string(),
+            Some(idx) => match matches.count() {
+                0 => return Ok(idx),
+                others => format!("{} columns", others + 1),
+            },
+        };
+        let level = self.field_path(projected, depth);
+        let found = match by_id {
+            Some(id) => format!("{columns} with field id {id} for {level}"),
+            None => format!("{columns} named {level}"),
+        };
+        Err(invalid_data!(
+            "Cannot project field {}: the record batch has {found}",
+            self.field_name(projected)
+        ))
+    }
+
+    fn not_a_struct(&self, projected: usize, depth: usize, data_type: &DataType) -> Error {
+        invalid_data!(
+            "Cannot project field {}: expected {} to be a struct column, got {data_type}",
+            self.field_name(projected),
+            self.field_path(projected, depth)
+        )
+    }
+
+    /// The dotted name of projected field `projected`.
+    fn field_name(&self, projected: usize) -> String {
+        self.field_path(projected, self.field_paths[projected].len() - 1)
+    }
+
+    /// The dotted name of the field at `depth` on the path to projected field `projected`.
+    fn field_path(&self, projected: usize, depth: usize) -> String {
+        self.field_paths[projected][..=depth]
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
 }
 
 #[cfg(test)]
 mod test {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray, StructArray};
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field, Fields, Schema};
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
     use crate::arrow::record_batch_projector::RecordBatchProjector;
-    use crate::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+    use crate::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, StructType, Type};
     use crate::{Error, ErrorKind};
 
     fn nested_projector() -> (RecordBatchProjector, Field, Field) {
@@ -485,5 +722,258 @@ mod test {
         assert_eq!(projector.projected_schema_ref().fields().len(), 2);
         assert_eq!(projector.projected_schema_ref().field(0).name(), "id");
         assert_eq!(projector.projected_schema_ref().field(1).name(), "age");
+    }
+
+    fn with_id(field: Field, id: i32) -> Field {
+        field.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    }
+
+    /// Projects `s.b` and `c` from `id: int, s: struct<a: int, b: int>, c: int`.
+    fn struct_and_column_projector() -> RecordBatchProjector {
+        let int = || Type::Primitive(PrimitiveType::Int);
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", int()).into(),
+                NestedField::required(
+                    2,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::required(3, "a", int()).into(),
+                        NestedField::required(4, "b", int()).into(),
+                    ])),
+                )
+                .into(),
+                NestedField::required(5, "c", int()).into(),
+            ])
+            .build()
+            .unwrap();
+        RecordBatchProjector::from_iceberg_schema(Arc::new(iceberg_schema), &[4, 5]).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::by_field_id(true)]
+    #[case::by_name(false)]
+    fn test_project_batch_finds_reordered_columns_among_extra_ones(#[case] with_ids: bool) {
+        let projector = struct_and_column_projector();
+        let field = |name: &str, data_type: DataType, id: i32| {
+            let field = Field::new(name, data_type, false);
+            if with_ids { with_id(field, id) } else { field }
+        };
+        let struct_fields = Fields::from(vec![
+            field("b", DataType::Int32, 4),
+            field("x", DataType::Int32, 98),
+            field("a", DataType::Int32, 3),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                field("extra", DataType::Utf8, 99),
+                field("c", DataType::Int32, 5),
+                field("s", DataType::Struct(struct_fields.clone()), 2),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["x", "y"])),
+                Arc::new(Int32Array::from(vec![50, 51])),
+                Arc::new(StructArray::new(
+                    struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(vec![40, 41])),
+                        Arc::new(Int32Array::from(vec![980, 981])),
+                        Arc::new(Int32Array::from(vec![30, 31])),
+                    ],
+                    None,
+                )),
+            ],
+        )
+        .unwrap();
+
+        let projected = projector.project_batch(batch).unwrap();
+
+        let expected = RecordBatch::try_new(projector.projected_schema_ref().clone(), vec![
+            Arc::new(Int32Array::from(vec![40, 41])),
+            Arc::new(Int32Array::from(vec![50, 51])),
+        ])
+        .unwrap();
+        assert_eq!(projected, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::missing_column(
+        vec![
+            with_id(Field::new("id", DataType::Int32, false), 1),
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("a", DataType::Int32, false), 3),
+                with_id(Field::new("b", DataType::Int32, false), 4),
+            ])), false), 2),
+        ],
+        "DataInvalid => Cannot project field c: the record batch has no column with field id 5 for c"
+    )]
+    #[case::missing_column_by_name(
+        vec![
+            Field::new("s", DataType::Struct(Fields::from(vec![
+                Field::new("b", DataType::Int32, false),
+            ])), false),
+        ],
+        "DataInvalid => Cannot project field c: the record batch has no column named c"
+    )]
+    #[case::missing_struct(
+        vec![
+            with_id(Field::new("id", DataType::Int32, false), 1),
+            with_id(Field::new("c", DataType::Int32, false), 5),
+        ],
+        "DataInvalid => Cannot project field s.b: the record batch has no column with field id 2 for s"
+    )]
+    #[case::struct_missing_child(
+        vec![
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("a", DataType::Int32, false), 3),
+            ])), false), 2),
+            with_id(Field::new("c", DataType::Int32, false), 5),
+        ],
+        "DataInvalid => Cannot project field s.b: the record batch has no column with field id 4 for s.b"
+    )]
+    #[case::not_a_struct(
+        vec![
+            with_id(Field::new("s", DataType::Int32, false), 2),
+            with_id(Field::new("c", DataType::Int32, false), 5),
+        ],
+        "DataInvalid => Cannot project field s.b: expected s to be a struct column, got Int32"
+    )]
+    #[case::same_name_other_field_id(
+        vec![
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("b", DataType::Int32, false), 4),
+            ])), false), 2),
+            with_id(Field::new("c", DataType::Int32, false), 9),
+        ],
+        "DataInvalid => Cannot project field c: the record batch has no column with field id 5 for c"
+    )]
+    #[case::column_without_field_id_among_ones_with(
+        vec![
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("b", DataType::Int32, false), 4),
+            ])), false), 2),
+            Field::new("c", DataType::Int32, false),
+        ],
+        "DataInvalid => Cannot project field c: the record batch has no column with field id 5 for c"
+    )]
+    #[case::duplicate_field_id(
+        vec![
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("b", DataType::Int32, false), 4),
+            ])), false), 2),
+            with_id(Field::new("c", DataType::Int32, false), 5),
+            with_id(Field::new("d", DataType::Int32, false), 5),
+        ],
+        "DataInvalid => Cannot project field c: the record batch has 2 columns with field id 5 for c"
+    )]
+    #[case::duplicate_name(
+        vec![
+            Field::new("s", DataType::Struct(Fields::from(vec![
+                Field::new("b", DataType::Int32, false),
+                Field::new("b", DataType::Int32, false),
+            ])), false),
+            Field::new("c", DataType::Int32, false),
+        ],
+        "DataInvalid => Cannot project field s.b: the record batch has 2 columns named s.b"
+    )]
+    #[case::malformed_field_id(
+        vec![
+            with_id(Field::new("s", DataType::Struct(Fields::from(vec![
+                with_id(Field::new("b", DataType::Int32, false), 4),
+            ])), false), 2),
+            with_id(Field::new("c", DataType::Int32, false), 5),
+            Field::new("junk", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "x".to_string(),
+            )])),
+        ],
+        "DataInvalid, context: { value: x, column: junk } => Failed to parse field id, source: \
+         invalid digit found in string"
+    )]
+    fn test_project_batch_errors(#[case] fields: Vec<Field>, #[case] expected: &str) {
+        let projector = struct_and_column_projector();
+        let batch = RecordBatch::new_empty(Arc::new(Schema::new(fields)));
+
+        let err = projector.project_batch(batch).unwrap_err();
+
+        assert_eq!(err.to_string(), expected);
+    }
+
+    #[test]
+    fn test_project_batch_resolves_each_batch_schema() {
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let projector =
+            RecordBatchProjector::from_iceberg_schema(Arc::new(iceberg_schema), &[1]).unwrap();
+        let batch = |names: [&str; 2], values: [i32; 2]| {
+            let fields = names.map(|name| Field::new(name, DataType::Int32, false));
+            RecordBatch::try_new(
+                Arc::new(Schema::new(fields.to_vec())),
+                values
+                    .map(|value| Arc::new(Int32Array::from(vec![value])) as ArrayRef)
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let in_order = batch(["a", "b"], [1, 2]);
+        let reordered = batch(["b", "a"], [2, 1]);
+
+        let projected = [&in_order, &reordered, &in_order]
+            .map(|batch| projector.project_batch_columns(batch).unwrap());
+
+        let expected = vec![Arc::new(Int32Array::from(vec![1])) as ArrayRef];
+        assert_eq!(projected, [expected.clone(), expected.clone(), expected]);
+    }
+
+    #[rstest::rstest]
+    #[case::short_batch(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("a", DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![3])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![4])) as ArrayRef,
+                ),
+            ])) as ArrayRef,
+        ],
+        "DataInvalid => Cannot project field c: column index 2 is out of bounds for length 2"
+    )]
+    #[case::short_struct(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![3])) as ArrayRef,
+            )])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![5])) as ArrayRef,
+        ],
+        "DataInvalid => Cannot project field s.b: column index 1 is out of bounds for length 1"
+    )]
+    #[case::not_a_struct(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![5])) as ArrayRef,
+        ],
+        "DataInvalid => Cannot project field s.b: expected s to be a struct column, got Int32"
+    )]
+    fn test_project_column_errors(#[case] columns: Vec<ArrayRef>, #[case] expected: &str) {
+        let projector = struct_and_column_projector();
+
+        let err = projector.project_column(&columns).unwrap_err();
+
+        assert_eq!(err.to_string(), expected);
     }
 }

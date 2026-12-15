@@ -547,4 +547,102 @@ mod tests {
             (Struct::from_iter([Some(Literal::double(0.0))]), vec![2]),
         ]);
     }
+
+    fn int_field_with_id(name: &str, id: i32) -> arrow_schema::Field {
+        arrow_schema::Field::new(name, DataType::Int32, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    }
+
+    fn split_partition_values(
+        schema_fields: Vec<crate::spec::NestedFieldRef>,
+        source_name: &str,
+        batch: &RecordBatch,
+    ) -> Vec<Struct> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(schema_fields)
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(
+            PartitionSpecBuilder::new(schema.clone())
+                .add_partition_field(source_name, "p", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let splitter =
+            RecordBatchPartitionSplitter::try_new_with_computed_values(schema, partition_spec)
+                .unwrap();
+        splitter
+            .split(batch)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key.data().clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_record_batch_partition_split_reordered_batch_uses_source_column() {
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                int_field_with_id("b", 2),
+                int_field_with_id("a", 1),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![100])),
+                Arc::new(Int32Array::from(vec![7])),
+            ],
+        )
+        .unwrap();
+
+        let partition_values = split_partition_values(
+            vec![
+                NestedField::required(1, "a", Type::Primitive(crate::spec::PrimitiveType::Int))
+                    .into(),
+                NestedField::required(2, "b", Type::Primitive(crate::spec::PrimitiveType::Int))
+                    .into(),
+            ],
+            "a",
+            &batch,
+        );
+
+        assert_eq!(partition_values, vec![Struct::from_iter([Some(
+            Literal::int(7)
+        )])]);
+    }
+
+    #[test]
+    fn test_record_batch_partition_split_batch_without_unknown_column() {
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                int_field_with_id("a", 1),
+                int_field_with_id("c", 3),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![9])),
+            ],
+        )
+        .unwrap();
+
+        let partition_values = split_partition_values(
+            vec![
+                NestedField::required(1, "a", Type::Primitive(crate::spec::PrimitiveType::Int))
+                    .into(),
+                NestedField::optional(2, "u", Type::Primitive(crate::spec::PrimitiveType::Unknown))
+                    .into(),
+                NestedField::required(3, "c", Type::Primitive(crate::spec::PrimitiveType::Int))
+                    .into(),
+            ],
+            "c",
+            &batch,
+        );
+
+        assert_eq!(partition_values, vec![Struct::from_iter([Some(
+            Literal::int(9)
+        )])]);
+    }
 }

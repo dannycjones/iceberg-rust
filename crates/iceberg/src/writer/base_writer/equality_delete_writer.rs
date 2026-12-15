@@ -543,6 +543,61 @@ mod test {
         assert!(err.to_string().contains("field_id: 99"), "{err}");
     }
 
+    #[test]
+    fn test_equality_delete_projects_reordered_nested_batch() {
+        let int = || Type::Primitive(PrimitiveType::Int);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", int()).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(3, "a", int()).into(),
+                            NestedField::required(4, "b", int()).into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let config = EqualityDeleteWriterConfig::new(vec![4, 1], schema.clone()).unwrap();
+        let arrow_schema = schema_to_arrow_schema(&schema).unwrap();
+        let DataType::Struct(struct_fields) = arrow_schema.field(1).data_type() else {
+            unreachable!()
+        };
+        let reordered_struct_fields =
+            Fields::from(vec![struct_fields[1].clone(), struct_fields[0].clone()]);
+        let id = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let b = Arc::new(Int32Array::from(vec![40, 41])) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema
+                    .field(1)
+                    .clone()
+                    .with_data_type(DataType::Struct(reordered_struct_fields.clone())),
+                arrow_schema.field(0).clone(),
+            ])),
+            vec![
+                Arc::new(StructArray::new(
+                    reordered_struct_fields,
+                    vec![b.clone(), Arc::new(Int32Array::from(vec![30, 31]))],
+                    None,
+                )),
+                id.clone(),
+            ],
+        )
+        .unwrap();
+
+        let projected = config.projector.project_batch(batch).unwrap();
+
+        let expected =
+            RecordBatch::try_new(config.projected_arrow_schema_ref().clone(), vec![b, id]).unwrap();
+        assert_eq!(projected, expected);
+    }
+
     #[tokio::test]
     async fn test_equality_delete_unreachable_column() -> Result<(), anyhow::Error> {
         let schema = Arc::new(
